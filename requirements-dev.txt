@@ -1,0 +1,4 @@
+pytest>=8
+ruff>=0.6
+# Local Spark with Delta Lake for the MERGE tests (delta-spark pins a compatible pyspark).
+delta-spark==4.0.0
