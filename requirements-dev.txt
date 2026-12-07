@@ -1,4 +1,5 @@
 pytest>=8
 ruff>=0.6
-# Local Spark with Delta Lake for the MERGE tests (delta-spark pins a compatible pyspark).
+# Local Spark with Delta Lake for the MERGE tests. Delta 4.0 is built for Spark 4.0, so pin the pair.
+pyspark==4.0.1
 delta-spark==4.0.0
