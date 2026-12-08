@@ -14,16 +14,13 @@
 import os
 import sys
 
-from pyspark.sql import functions as F
-
 dbutils.widgets.text("catalog", "workspace")
 dbutils.widgets.text("schema", "lakehouse")
 dbutils.widgets.text("src_path", "../src")
 catalog, schema = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 sys.path.append(os.path.abspath(dbutils.widgets.get("src_path")))
 
-from lakehouse.merge import merge_orders, merge_scd2  # noqa: E402
-from lakehouse.transforms import split_customers, split_orders  # noqa: E402
+from lakehouse.pipeline import silver_customers_batch, silver_orders_batch  # noqa: E402
 
 db = f"{catalog}.{schema}"
 checkpoints = f"/Volumes/{catalog}/{schema}/checkpoints"
@@ -31,21 +28,12 @@ checkpoints = f"/Volumes/{catalog}/{schema}/checkpoints"
 # COMMAND ----------
 
 
-def quarantine(bad, table):
-    (bad.withColumn("_quarantined_at", F.current_timestamp())
-        .write.format("delta").mode("append").option("mergeSchema", True).saveAsTable(table))
-
-
 def orders_batch(batch_df, batch_id):
-    good, bad = split_orders(batch_df)
-    quarantine(bad, f"{db}.silver_orders_quarantine")
-    merge_orders(good, f"{db}.silver_orders")
+    silver_orders_batch(batch_df, db)
 
 
 def customers_batch(batch_df, batch_id):
-    good, bad = split_customers(batch_df)
-    quarantine(bad, f"{db}.silver_customers_quarantine")
-    merge_scd2(good, f"{db}.dim_customer")
+    silver_customers_batch(batch_df, db)
 
 
 for source, handler in (("bronze_orders", orders_batch), ("bronze_customers", customers_batch)):

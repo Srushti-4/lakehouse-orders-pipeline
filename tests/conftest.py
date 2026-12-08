@@ -35,7 +35,7 @@ def spark(tmp_path_factory):
     session.stop()
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def delta(spark):
     if not (HAS_DELTA and CAN_WRITE):
         pytest.skip("needs delta-spark and a writable local filesystem (runs in CI)")

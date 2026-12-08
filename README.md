@@ -58,7 +58,7 @@ src/lakehouse/
 notebooks/        00 generate -> 01 bronze (Auto Loader) -> 02 silver (MERGE) -> 03 gold (+ checks)
 pipelines/        orders_pipeline.py - the Lakeflow / DLT version (expectations, APPLY CHANGES SCD1/SCD2)
 databricks.yml    Asset Bundle: the Job (4 tasks) and the pipeline, serverless
-tests/            pytest on local Spark: transforms, generator, and Delta MERGE / SCD2 behaviour
+tests/            pytest on local Spark: transforms, generator, Delta MERGE / SCD2, end-to-end run
 ```
 
 ## SCD Type 2 in one MERGE
@@ -111,6 +111,20 @@ pytest
 The transforms and generator tests run on any machine with Java. The Delta MERGE and SCD Type 2 tests
 need `delta-spark` and write local tables (they are skipped on Windows without Hadoop's `winutils.exe`);
 GitHub Actions runs all of them on every push.
+
+`tests/test_end_to_end.py` runs three days of generated data through bronze -> silver -> gold with the same
+functions the notebooks call (`lakehouse.pipeline`), and checks the result against an independent
+plain-Python model (`tests/reference.py`):
+
+| Over 3 days | Rows |
+|---|---|
+| Raw orders landed | 507 |
+| Quarantined (bad quantity, price, timestamp or status) | 12 |
+| Orders in silver after dedup + MERGE of updates | 450 |
+| Customers / SCD2 rows (8 moved city) | 44 / 52 |
+
+It also checks gold reconciles with silver, stale customer updates never apply, and that replaying a day
+leaves every table unchanged.
 
 ## Tech
 
