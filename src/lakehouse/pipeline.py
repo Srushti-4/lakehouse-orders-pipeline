@@ -125,13 +125,16 @@ def enforce_deletions(spark, db: str) -> dict[str, int]:
 
 def purge_erased_files(spark, db: str, retain_hours: int = 168) -> None:
     """Make erasures physical. With deletion vectors (the Databricks default) DELETE only marks rows as removed,
-    so REORG ... APPLY (PURGE) rewrites those files first; VACUUM then removes old files once they are older
-    than the retention period (7 days by default), after which time travel can no longer read the rows."""
+    so on those tables REORG ... APPLY (PURGE) rewrites the files first; VACUUM then removes old files once
+    they are older than the retention period (7 days by default), after which time travel cannot read the rows."""
     for t in PII_TABLES:
         name = f"{db}.{t}"
-        if _exists(spark, name):
-            spark.sql(f"REORG TABLE {name} APPLY (PURGE)")
-            spark.sql(f"VACUUM {name} RETAIN {int(retain_hours)} HOURS")
+        if not _exists(spark, name):
+            continue
+        props = spark.sql(f"DESCRIBE DETAIL {name}").first()["properties"] or {}
+        if str(props.get("delta.enableDeletionVectors", "false")).lower() == "true":
+            spark.sql(f"REORG TABLE {name} APPLY (PURGE)")         # only needed with deletion vectors
+        spark.sql(f"VACUUM {name} RETAIN {int(retain_hours)} HOURS")
 
 
 # ---------------------------------------------------------------- silver
