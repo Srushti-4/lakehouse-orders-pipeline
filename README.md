@@ -10,12 +10,19 @@ An end-to-end **medallion lakehouse** for e-commerce orders, built twice on purp
    expectations and `APPLY CHANGES` (AUTO CDC).
 
 Both share one tested Python package for data-quality rules and business logic, and both deploy with a
-**Databricks Asset Bundle** on serverless compute (works on Databricks Free Edition).
+**Databricks Asset Bundle** on serverless compute (works on Databricks Free Edition). One job runs both
+versions on the same files and checks that their gold tables are identical.
+
+On top of the medallion layers: **GDPR erasure** (hashed registry, deletes in every layer, purge + VACUUM),
+a **schema change** mid-stream, **incremental gold** from the change data feed, a **run-metrics table with a
+quality gate**, liquid clustering, and an **AI/BI dashboard**.
 
 ```mermaid
 flowchart LR
   G[Generator<br/>1 batch = 1 day] -->|JSON / CSV files| L[(Landing volume)]
-  L -->|Auto Loader| B[Bronze<br/>bronze_orders<br/>bronze_customers]
+  L -->|Auto Loader| B[Bronze<br/>bronze_orders<br/>bronze_customers<br/>bronze_deletions]
+  B -->|erasure requests| R[(gdpr_deleted_customers<br/>hashed ids)]
+  R -.->|delete in every layer| S1
   B -->|clean + rules| Q[(Quarantine<br/>with broken rule names)]
   B -->|dedupe + MERGE| S1[silver_orders<br/>latest status]
   B -->|SCD Type 2 MERGE| S2[dim_customer<br/>full history]
@@ -23,6 +30,8 @@ flowchart LR
   S2 --> G1
   S1 --> G2[gold_customer_value]
   S2 --> G2
+  S1 -.->|change data feed| G1
+  G1 --> M[(pipeline_runs<br/>metrics + quality gate)]
 ```
 
 ## What it handles
@@ -38,14 +47,34 @@ The generator produces one day of data per batch, with the problems real pipelin
 | Customer moves city | **SCD Type 2**: the current row is closed (`end_ts`, `is_current = false`) and a new version added |
 | Unchanged re-send, stale out-of-order customer update | Ignored - no duplicate versions, old data never overwrites new |
 | Re-running a job or replaying a file | Safe: Auto Loader and stream checkpoints skip processed files; MERGEs are idempotent |
-| Unexpected new columns | Auto Loader `rescue` mode puts them in `_rescued_data` instead of failing |
+| New source column (`coupon_code` from day 3) | Auto Loader `addNewColumns` evolves bronze (the task retry restarts the stream); silver has a fixed contract where `coupon_code` is NULL for older files; other unknown columns are reported in `pipeline_runs` |
+| A customer asks to be erased (day 4) | Hash goes to `gdpr_deleted_customers`; the customer is deleted from bronze, silver, quarantine and gold, filtered from late or replayed data, then `REORG ... PURGE` + `VACUUM` remove the old files |
+| Too many bad rows, or gold that doesn't add up | Each run writes a row to `pipeline_runs`; the job fails if over 5% of a batch is quarantined or reconciliation fails |
+| Gold rebuilt from scratch every day | Incremental: the silver change data feed says which dates and customers changed; only those are recomputed and MERGEd |
 
 **Point-in-time join.** `gold_daily_city_sales` joins each order to the customer version that was valid
 *when the order was placed* (`order_ts` between `start_ts` and `end_ts`), so June revenue stays in Pune
 even after the customer moves to Mumbai.
 
-**Reconciliation.** The gold notebook fails the job if gold revenue or order counts don't match silver, or a
-customer has two current rows.
+**Reconciliation and the quality gate.** Every run appends to `pipeline_runs`: rows per layer, quarantine rate
+and the most-broken rule, unexpected source columns, erased customers, how many gold dates and customers were
+recomputed, and whether gold reconciles with silver. The job fails (after logging the row) if more than
+`max_quarantine_rate` (default 5%) of the batch was quarantined, or gold revenue / order counts don't match
+silver, or a customer has two current rows.
+
+**Incremental gold.** Both silver tables keep a Delta **change data feed**. The gold step reads the changes
+since its last run and recomputes only: the dates and customers of changed or deleted orders, and - for a new
+customer version starting at time S - that customer and the dates of their orders placed at or after S (only
+those can switch city). One `MERGE ... WHEN NOT MATCHED BY SOURCE ... DELETE` per gold table replaces exactly
+those rows. The test checks the result equals a full rebuild.
+
+**Erasure is physical, not just logical.** A DELETE hides rows from the current version, but time travel can
+still read older versions, and with deletion vectors (the Databricks default) the rows stay inside the files.
+`purge_erased_files` runs `REORG TABLE ... APPLY (PURGE)` and `VACUUM`; the end-to-end test shows time travel
+to the old version fails afterwards.
+
+**Two versions, one answer.** Notebook `04_compare_with_lakeflow` compares the notebook and Lakeflow gold
+tables row by row (`exceptAll` both ways) and fails the job if they differ.
 
 ## Layout
 
@@ -53,11 +82,14 @@ customer has two current rows.
 src/lakehouse/
   quality.py      data-quality rules (SQL expressions) - shared by notebooks and the Lakeflow pipeline
   transforms.py   parse, validate/quarantine, dedupe, point-in-time join, gold tables (pure DataFrame code)
-  merge.py        Delta MERGE: idempotent order upsert, SCD Type 2 in one MERGE
-  generate.py     deterministic synthetic batches with planted problems
-notebooks/        00 generate -> 01 bronze (Auto Loader) -> 02 silver (MERGE) -> 03 gold (+ checks)
+  merge.py        Delta MERGE: idempotent order upsert, SCD Type 2 in one MERGE (both with change data feed)
+  pipeline.py     the steps the notebooks run: bronze, erasure, silver, incremental gold, run metrics + gate
+  generate.py     deterministic synthetic batches with planted problems, a schema change and an erasure request
+notebooks/        00 generate -> 01 bronze (Auto Loader) -> 02 silver (MERGE, erasure) -> 03 gold (incremental,
+                  metrics, gate, clustering) ; 04 compare with the Lakeflow version
 pipelines/        orders_pipeline.py - the Lakeflow / DLT version (expectations, APPLY CHANGES SCD1/SCD2)
-databricks.yml    Asset Bundle: the Job (4 tasks) and the pipeline, serverless
+dashboards/       lakehouse.lvdash.json - AI/BI dashboard: revenue by city, quarantine rate, gold work per run
+databricks.yml    Asset Bundle: the Job (6 tasks, both versions + comparison), the pipeline, the dashboard
 tests/            pytest on local Spark: transforms, generator, Delta MERGE / SCD2, end-to-end run
 ```
 
@@ -93,9 +125,13 @@ databricks auth login --host https://<your-workspace-url>
 databricks bundle deploy -t free
 databricks bundle run -t free lakehouse_job --params batch=0
 databricks bundle run -t free lakehouse_job --params batch=1     # a second day: moves, updates, late orders
-databricks bundle run -t free lakehouse_job --params batch=2
-databricks bundle run -t free orders_pipeline                    # the declarative version, into lakehouse_dlt
+databricks bundle run -t free lakehouse_job --params batch=2     # coupon_code appears (schema change)
+databricks bundle run -t free lakehouse_job --params batch=3     # a GDPR erasure request
+databricks bundle run -t free lakehouse_job --params batch=4
 ```
+
+Each job run also updates the Lakeflow pipeline (schema `lakehouse_dlt`) and compares the two. The dashboard
+looks up the "Serverless Starter Warehouse"; pass `--var warehouse_id=<id>` if yours has another name.
 
 Then query `workspace.lakehouse.dim_customer` (history per customer), `silver_orders_quarantine`
 (`explode(_dq_failures)` shows which rules broke) and the gold tables. Use `-t dev` and the `main` catalog
@@ -112,22 +148,36 @@ The transforms and generator tests run on any machine with Java. The Delta MERGE
 need `delta-spark` and write local tables (they are skipped on Windows without Hadoop's `winutils.exe`);
 GitHub Actions runs all of them on every push.
 
-`tests/test_end_to_end.py` runs three days of generated data through bronze -> silver -> gold with the same
+`tests/test_end_to_end.py` runs five days of generated data through bronze -> silver -> gold with the same
 functions the notebooks call (`lakehouse.pipeline`), and checks the result against an independent
 plain-Python model (`tests/reference.py`):
 
-| Over 3 days | Rows |
+| Over 5 days | Rows |
 |---|---|
-| Raw orders landed | 507 |
-| Quarantined (bad quantity, price, timestamp or status) | 12 |
-| Orders in silver after dedup + MERGE of updates | 450 |
-| Customers / SCD2 rows (8 moved city) | 44 / 52 |
+| Raw orders landed | 855 |
+| Removed by the erasure request (customer C013, day 4) | 11 |
+| Quarantined (bad quantity, price, timestamp or status) | 20 |
+| Orders in silver after dedup + MERGE of updates | 741 |
+| ... of which carry the new `coupon_code` column | 254 |
+| Customers / SCD2 rows (12 moved city) | 47 / 62 |
 
-It also checks gold reconciles with silver, stale customer updates never apply, and that replaying a day
-leaves every table unchanged.
+It also checks that:
+
+- gold reconciles with silver, and **incremental gold equals a full rebuild**;
+- stale customer updates never apply;
+- the erased customer is in **no** table (only a hash in the registry), and after purge + VACUUM time travel
+  can no longer read their old rows;
+- every run logged a `pipeline_runs` row, passed the gate, and from day 2 on gold ran incrementally (the last
+  day recomputed only some of the dates);
+- **replaying a day leaves every table unchanged**, quarantine and bronze included.
+
+Unit tests cover the gate (it fails at 12% quarantined), schema-drift detection and the table comparison
+used against the Lakeflow version. The notebooks-vs-Lakeflow comparison, liquid clustering and the dashboard
+run only on Databricks.
 
 ## Tech
 
 PySpark · Delta Lake (MERGE, SCD Type 2) · Auto Loader · Structured Streaming (`availableNow`, `foreachBatch`) ·
-Lakeflow Declarative Pipelines / Delta Live Tables (expectations, APPLY CHANGES) · Unity Catalog (volumes) ·
+Change data feed · liquid clustering · VACUUM / REORG PURGE ·
+Lakeflow Declarative Pipelines / Delta Live Tables (expectations, APPLY CHANGES) · Unity Catalog (volumes) · AI/BI dashboards ·
 Databricks Asset Bundles · Databricks Jobs · serverless · pytest · GitHub Actions

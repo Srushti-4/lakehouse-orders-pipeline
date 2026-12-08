@@ -1,6 +1,13 @@
 import json
 
-from lakehouse.generate import ORDERS_PER_BATCH, make_batch, write_batch
+from lakehouse.generate import (
+    DELETION_BATCH,
+    ORDERS_PER_BATCH,
+    SCHEMA_CHANGE_BATCH,
+    make_batch,
+    make_deletions,
+    write_batch,
+)
 from lakehouse.transforms import split_orders
 
 
@@ -38,3 +45,12 @@ def test_write_batch_and_quality_rules(tmp_path, spark):
     good, bad = split_orders(raw)
     assert bad.count() == 4                                                  # the four planted bad records
     assert good.count() == n_orders - 4 and good.select("order_id").distinct().count() >= ORDERS_PER_BATCH
+
+
+def test_schema_change_and_erasure_request_arrive_on_their_days(tmp_path):
+    assert not any("coupon_code" in o for o in make_batch(SCHEMA_CHANGE_BATCH - 1)[0])
+    later = make_batch(SCHEMA_CHANGE_BATCH)[0]
+    assert any(o.get("coupon_code") for o in later) and any(o.get("coupon_code") is None for o in later)
+    assert [b for b in range(6) if make_deletions(b)] == [DELETION_BATCH]
+    write_batch(tmp_path, 0)
+    assert (tmp_path / "deletions" / "batch_0000.csv").read_text().strip() == "customer_id,requested_at"

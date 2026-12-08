@@ -20,5 +20,5 @@ jobs:
       - run: pip install -r requirements-dev.txt -e .
       - name: Lint (ruff)
         run: ruff check --output-format github .
-      - name: Tests - transforms, generator, Delta MERGE and SCD Type 2 on local Spark
+      - name: Tests - unit, Delta MERGE / SCD2, and the 5-day end-to-end run on local Spark + Delta
         run: python -m pytest -v -rs

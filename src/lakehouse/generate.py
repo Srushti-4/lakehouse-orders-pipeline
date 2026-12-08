@@ -6,7 +6,9 @@ Each batch deliberately contains the problems a real pipeline has to handle:
   - late orders (placed two days before the batch date),
   - bad records (missing id, zero quantity, unknown status, unparseable timestamp),
   - customer changes (a customer moves city), new customers, unchanged re-sends and stale
-    (out-of-order) updates that must not overwrite newer data.
+    (out-of-order) updates that must not overwrite newer data,
+  - a schema change: from SCHEMA_CHANGE_BATCH on, orders carry a new `coupon_code` field,
+  - a GDPR erasure request: in DELETION_BATCH a customer asks to be deleted (landing/deletions/).
 Deterministic: the same batch number always gives the same data.
 """
 from __future__ import annotations
@@ -23,6 +25,9 @@ PRODUCTS = {f"P{i:02d}": round(99 + i * 37.5, 2) for i in range(1, 13)}
 FIRST_DAY = datetime(2025, 6, 1)
 INITIAL_CUSTOMERS = 40
 ORDERS_PER_BATCH = 150
+SCHEMA_CHANGE_BATCH = 2          # day 3: the source starts sending coupon_code
+DELETION_BATCH = 3               # day 4: one customer asks to be erased
+COUPONS = ["SAVE10", "FESTIVE", "NEWUSER"]
 
 
 def _fmt(ts: datetime) -> str:
@@ -71,6 +76,7 @@ def make_batch(batch: int, _state: dict | None = None) -> tuple[list[dict], list
     known = sorted(set(state) | {c["customer_id"] for c in customers})
 
     orders: list[dict] = []
+    coupons = random.Random(7000 + batch)                                # separate stream: other data unchanged
     for i in range(ORDERS_PER_BATCH):
         product = rng.choice(list(PRODUCTS))
         late = i < 3 and batch >= 2
@@ -78,6 +84,8 @@ def make_batch(batch: int, _state: dict | None = None) -> tuple[list[dict], list
         orders.append({"order_id": f"O{batch:03d}{i:04d}", "customer_id": rng.choice(known),
                        "product_id": product, "quantity": rng.randint(1, 5), "unit_price": PRODUCTS[product],
                        "order_ts": _fmt(placed), "status": "placed", "updated_at": _fmt(placed)})
+        if batch >= SCHEMA_CHANGE_BATCH:                                 # new column in the source
+            orders[-1]["coupon_code"] = coupons.choice([None, None, *COUPONS])
     if batch > 0 and _state is None:                                     # status updates to yesterday's orders
         prev = make_batch(batch - 1, _state=_state_before(batch - 1))[0]
         pool = sorted({o["order_id"]: o for o in prev if o["order_id"] and o["order_id"][-4:].isdigit()
@@ -97,12 +105,25 @@ def make_batch(batch: int, _state: dict | None = None) -> tuple[list[dict], list
     return orders, customers
 
 
+def make_deletions(batch: int) -> list[dict]:
+    """GDPR erasure requests in this batch: one customer who has moved city (so has SCD2 history)."""
+    if batch != DELETION_BATCH:
+        return []
+    state, (_, day0) = _state_before(batch), make_batch(0)
+    first_city = {c["customer_id"]: c["city"] for c in day0}
+    moved = sorted(c for c in state if c in first_city and state[c]["city"] != first_city[c])
+    cid = random.Random(5000 + batch).choice(moved)
+    return [{"customer_id": cid, "requested_at": _fmt(FIRST_DAY + timedelta(days=batch, hours=9))}]
+
+
 def write_batch(landing: str | Path, batch: int) -> tuple[int, int]:
-    """Writes landing/orders/batch_NNNN.json (JSON lines) and landing/customers/batch_NNNN.csv."""
+    """Writes landing/orders/batch_NNNN.json (JSON lines), landing/customers/batch_NNNN.csv and
+    landing/deletions/batch_NNNN.csv (header only when there are no requests)."""
     orders, customers = make_batch(batch)
     root = Path(landing)
     (root / "orders").mkdir(parents=True, exist_ok=True)
     (root / "customers").mkdir(parents=True, exist_ok=True)
+    (root / "deletions").mkdir(parents=True, exist_ok=True)
     with open(root / "orders" / f"batch_{batch:04d}.json", "w", encoding="utf-8") as f:
         f.writelines(json.dumps(o) + "\n" for o in orders)
     with open(root / "customers" / f"batch_{batch:04d}.csv", "w", encoding="utf-8", newline="") as f:
@@ -110,4 +131,8 @@ def write_batch(landing: str | Path, batch: int) -> tuple[int, int]:
                            extrasaction="ignore")
         w.writeheader()
         w.writerows(customers)
+    with open(root / "deletions" / f"batch_{batch:04d}.csv", "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["customer_id", "requested_at"])
+        w.writeheader()
+        w.writerows(make_deletions(batch))
     return len(orders), len(customers)

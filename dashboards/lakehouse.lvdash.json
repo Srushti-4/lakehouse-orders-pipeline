@@ -1,0 +1,495 @@
+{
+  "datasets": [
+    {
+      "name": "kpis",
+      "displayName": "Headline numbers",
+      "queryLines": [
+        "SELECT\n",
+        "  (SELECT sum(revenue) FROM gold_daily_city_sales) AS revenue,\n",
+        "  (SELECT sum(orders) FROM gold_daily_city_sales) AS orders,\n",
+        "  (SELECT count(*) FROM gold_customer_value) AS customers,\n",
+        "  (SELECT avg(quarantine_rate) FROM pipeline_runs) AS avg_quarantine_rate\n"
+      ]
+    },
+    {
+      "name": "daily",
+      "displayName": "Daily sales by city",
+      "queryLines": [
+        "SELECT order_date, city, revenue, orders FROM gold_daily_city_sales\n"
+      ]
+    },
+    {
+      "name": "runs",
+      "displayName": "Pipeline runs",
+      "queryLines": [
+        "SELECT batch, max_by(quarantine_rate, run_at) AS quarantine_rate,\n",
+        "  max_by(gold_dates_recomputed, run_at) AS gold_dates_recomputed, max_by(gate_passed, run_at) AS gate_passed\n",
+        "FROM pipeline_runs GROUP BY batch\n"
+      ]
+    },
+    {
+      "name": "rules",
+      "displayName": "Broken data-quality rules",
+      "queryLines": [
+        "SELECT rule, count(*) AS rows FROM (\n",
+        "  SELECT explode(_dq_failures) AS rule FROM silver_orders_quarantine) GROUP BY rule\n"
+      ]
+    },
+    {
+      "name": "top",
+      "displayName": "Top customers",
+      "queryLines": [
+        "SELECT name, city, revenue FROM gold_customer_value ORDER BY revenue DESC LIMIT 10\n"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "overview",
+      "displayName": "Overview",
+      "layout": [
+        {
+          "widget": {
+            "name": "k_revenue",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpis",
+                  "fields": [
+                    {
+                      "name": "revenue",
+                      "expression": "`revenue`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "revenue",
+                  "displayName": "Revenue"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Revenue"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "k_orders",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpis",
+                  "fields": [
+                    {
+                      "name": "orders",
+                      "expression": "`orders`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "orders",
+                  "displayName": "Orders"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Orders"
+              }
+            }
+          },
+          "position": {
+            "x": 1,
+            "y": 0,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "k_customers",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpis",
+                  "fields": [
+                    {
+                      "name": "customers",
+                      "expression": "`customers`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "customers",
+                  "displayName": "Customers"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Customers"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 0,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "k_quarantine",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpis",
+                  "fields": [
+                    {
+                      "name": "avg_quarantine_rate",
+                      "expression": "`avg_quarantine_rate`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg_quarantine_rate",
+                  "displayName": "Avg. quarantine rate"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Avg. quarantine rate"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 0,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "revenue_by_day",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "order_date",
+                      "expression": "`order_date`"
+                    },
+                    {
+                      "name": "sum(revenue)",
+                      "expression": "SUM(`revenue`)"
+                    },
+                    {
+                      "name": "city",
+                      "expression": "`city`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "order_date",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "order date"
+                },
+                "y": {
+                  "fieldName": "sum(revenue)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "revenue"
+                },
+                "color": {
+                  "fieldName": "city",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "city"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Revenue by day and city (city at order time)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "quarantine",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "batch",
+                      "expression": "`batch`"
+                    },
+                    {
+                      "name": "sum(quarantine_rate)",
+                      "expression": "SUM(`quarantine_rate`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "batch",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "batch"
+                },
+                "y": {
+                  "fieldName": "sum(quarantine_rate)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "quarantine rate"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Quarantine rate per batch (gate: 5%)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "gold_work",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "batch",
+                      "expression": "`batch`"
+                    },
+                    {
+                      "name": "sum(gold_dates_recomputed)",
+                      "expression": "SUM(`gold_dates_recomputed`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "batch",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "batch"
+                },
+                "y": {
+                  "fieldName": "sum(gold_dates_recomputed)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "gold dates recomputed"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Gold dates recomputed per batch"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 8,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "rules",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "rules",
+                  "fields": [
+                    {
+                      "name": "rule",
+                      "expression": "`rule`"
+                    },
+                    {
+                      "name": "sum(rows)",
+                      "expression": "SUM(`rows`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "rule",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "rule"
+                },
+                "y": {
+                  "fieldName": "sum(rows)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "rows"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Rows quarantined by rule"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 13,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "top",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "top",
+                  "fields": [
+                    {
+                      "name": "name",
+                      "expression": "`name`"
+                    },
+                    {
+                      "name": "sum(revenue)",
+                      "expression": "SUM(`revenue`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "name",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "name"
+                },
+                "y": {
+                  "fieldName": "sum(revenue)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "revenue"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Top 10 customers by revenue"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 13,
+            "width": 3,
+            "height": 5
+          }
+        }
+      ]
+    }
+  ]
+}

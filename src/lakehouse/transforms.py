@@ -24,7 +24,12 @@ def _ts(c: str):
 
 
 def parse_orders(raw: DataFrame) -> DataFrame:
-    """Raw bronze orders -> typed columns plus amount. Keeps ingestion metadata when present."""
+    """Raw bronze orders -> typed columns plus amount. Keeps ingestion metadata when present.
+
+    Silver has a fixed contract: coupon_code (added to the source on day 3) is part of it and is NULL for
+    older files that don't have the field; any other new source column stays in bronze until it is added here.
+    """
+    coupon = _text("coupon_code") if "coupon_code" in raw.columns else F.lit(None).cast("string")
     return raw.select(
         _text("order_id").alias("order_id"),
         _text("customer_id").alias("customer_id"),
@@ -33,6 +38,7 @@ def parse_orders(raw: DataFrame) -> DataFrame:
         F.expr("try_cast(unit_price AS DECIMAL(10,2))").alias("unit_price"),
         _ts("order_ts").alias("order_ts"),
         F.lower(_text("status")).alias("status"),
+        coupon.alias("coupon_code"),
         _ts("updated_at").alias("updated_at"),
         *[c for c in META if c in raw.columns],
     ).withColumn("amount", (F.col("quantity") * F.col("unit_price")).cast("decimal(12,2)"))
@@ -114,3 +120,12 @@ def gold_customer_value(orders: DataFrame, dim: DataFrame, current: str = "is_cu
             .fillna({"orders": 0})
             .withColumn("revenue", F.coalesce("revenue", F.lit(0).cast("decimal(14,2)")))
             .orderBy(F.desc("revenue"), "customer_id"))
+
+
+def compare_tables(a: DataFrame, b: DataFrame) -> tuple[int, int]:
+    """(rows only in a, rows only in b), comparing whole rows with duplicates counted. (0, 0) = identical."""
+    if set(a.columns) != set(b.columns):
+        raise ValueError(f"Columns differ: {sorted(set(a.columns) ^ set(b.columns))}")
+    cols = sorted(a.columns)
+    a, b = a.select(cols), b.select(cols)
+    return a.exceptAll(b).count(), b.exceptAll(a).count()

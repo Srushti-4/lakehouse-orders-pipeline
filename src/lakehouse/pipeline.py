@@ -1,14 +1,21 @@
 """The pipeline steps the notebooks run, as plain functions - so the end-to-end test runs the same code.
 
-Notebook 01 ingests with Auto Loader; `read_landing_batch` is the batch equivalent used by the test.
-Notebooks 02 and 03 call `silver_orders_batch`, `silver_customers_batch`, `build_gold` and `reconcile`.
+Per batch (one day of files):
+  bronze   append_bronze               (notebook 01 uses Auto Loader; this is the batch equivalent)
+  silver   register_deletions -> silver_orders_batch -> silver_customers_batch -> enforce_deletions
+  gold     build_gold (incremental, from the silver change data feed) -> record_run (metrics + quality gate)
+
+Every step is idempotent: replaying a batch leaves every table as it was.
 """
 from __future__ import annotations
+
+from datetime import datetime
 
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
 from .merge import merge_orders, merge_scd2
+from .quality import MAX_QUARANTINE_RATE, ORDER_COLUMNS
 from .transforms import (
     CANCELLED,
     gold_customer_value,
@@ -18,44 +25,232 @@ from .transforms import (
     split_orders,
 )
 
-ORDER_FIELDS = ["order_id", "customer_id", "product_id", "quantity", "unit_price", "order_ts", "status", "updated_at"]
-CUSTOMER_FIELDS = ["customer_id", "name", "city", "segment", "updated_at"]
+META = ("_source_file", "_ingested_at", "_rescued_data")
+DELETION_SCHEMA = "customer_id STRING, requested_at STRING"
+REGISTRY = "gdpr_deleted_customers"
+# Every table that holds customer data. Erasure removes the customer from all of them.
+PII_TABLES = ("bronze_orders", "bronze_customers", "bronze_deletions", "silver_orders", "silver_orders_quarantine",
+              "dim_customer", "silver_customers_quarantine")
+GOLD_STATE = "_gold_state"
+RUNS = "pipeline_runs"
+# Liquid clustering keys (Databricks only - see optimize_layout).
+CLUSTERING = {"silver_orders": ("customer_id", "order_ts"), "dim_customer": ("customer_id",),
+              "gold_daily_city_sales": ("order_date",), "gold_customer_value": ("customer_id",)}
 
 
-def read_landing_batch(spark, landing: str, batch: int) -> tuple[DataFrame, DataFrame]:
-    """Bronze rows for one batch's files, every column as a string (like Auto Loader without type inference)."""
+def _exists(spark, table: str) -> bool:
+    return spark.catalog.tableExists(table)
+
+
+def _sql_list(values) -> str:
+    return ", ".join("'" + str(v).replace("'", "''") + "'" for v in values)
+
+
+def _files(df: DataFrame) -> list[str]:
+    return [r[0] for r in df.select("_source_file").distinct().collect()] if "_source_file" in df.columns else []
+
+
+# ---------------------------------------------------------------- bronze
+
+def read_landing_batch(spark, landing: str, batch: int) -> tuple[DataFrame, DataFrame, DataFrame]:
+    """Bronze rows for one batch's files - orders, customers, deletion requests - every value as text.
+    Order columns are inferred from the files, so a new source field (coupon_code) shows up as a new column,
+    like Auto Loader with schemaEvolutionMode = addNewColumns."""
     meta = [F.col("_metadata.file_path").alias("_source_file"), F.current_timestamp().alias("_ingested_at")]
-    orders = (spark.read.schema(", ".join(f"{c} STRING" for c in ORDER_FIELDS))
-              .json(f"{landing}/orders/batch_{batch:04d}.json").select("*", *meta))
-    customers = (spark.read.option("header", True).schema(", ".join(f"{c} STRING" for c in CUSTOMER_FIELDS))
-                 .csv(f"{landing}/customers/batch_{batch:04d}.csv").select("*", *meta))
-    return orders, customers
+    name = f"batch_{batch:04d}"
+    orders = spark.read.option("primitivesAsString", True).json(f"{landing}/orders/{name}.json").select("*", *meta)
+    customers = spark.read.option("header", True).csv(f"{landing}/customers/{name}.csv").select("*", *meta)
+    deletions = (spark.read.option("header", True).schema(DELETION_SCHEMA)
+                 .csv(f"{landing}/deletions/{name}.csv").select("*", *meta))
+    return orders, customers, deletions
 
 
-def _quarantine(bad: DataFrame, table: str) -> None:
+def append_bronze(df: DataFrame, table: str) -> None:
+    """Append raw rows, adding any new columns. Re-loading a file replaces its earlier rows (idempotent)."""
+    spark = df.sparkSession
+    files = _files(df)
+    if files and _exists(spark, table):
+        spark.sql(f"DELETE FROM {table} WHERE _source_file IN ({_sql_list(files)})")
+    df.write.format("delta").mode("append").option("mergeSchema", True).saveAsTable(table)
+
+
+# ---------------------------------------------------------------- deletions (GDPR erasure)
+
+def register_deletions(bronze: DataFrame, db: str) -> None:
+    """Record erasure requests in a registry that keeps only a SHA-256 hash of the customer id, never the id."""
+    spark = bronze.sparkSession
+    registry = f"{db}.{REGISTRY}"
+    if not _exists(spark, registry):
+        spark.sql(f"CREATE TABLE {registry} (customer_id_hash STRING, requested_at TIMESTAMP, "
+                  "registered_at TIMESTAMP) USING DELTA")
+    (bronze.select(F.sha2(F.trim(F.col("customer_id")), 256).alias("customer_id_hash"),
+                   F.expr("try_to_timestamp(requested_at)").alias("requested_at"))
+        .filter("customer_id_hash IS NOT NULL").dropDuplicates(["customer_id_hash"])
+        .createOrReplaceTempView("_deletion_requests"))
+    spark.sql(f"""
+        MERGE INTO {registry} t USING _deletion_requests s ON t.customer_id_hash = s.customer_id_hash
+        WHEN NOT MATCHED THEN INSERT (customer_id_hash, requested_at, registered_at)
+                              VALUES (s.customer_id_hash, s.requested_at, current_timestamp())
+    """)
+
+
+def _drop_deleted(df: DataFrame, db: str) -> DataFrame:
+    """Rows of erased customers never reach silver, even if their data arrives late or is replayed."""
+    spark = df.sparkSession
+    if not _exists(spark, f"{db}.{REGISTRY}"):
+        return df
+    gone = spark.table(f"{db}.{REGISTRY}").select("customer_id_hash")
+    return df.join(gone, F.sha2(df["customer_id"], 256) == gone["customer_id_hash"], "left_anti")
+
+
+def enforce_deletions(spark, db: str) -> dict[str, int]:
+    """Delete every registered customer from bronze, silver and quarantine. Returns rows removed per table.
+    Runs every batch, so data re-ingested later (a late file, a replay) is removed again. Old file versions
+    stay readable through time travel until VACUUM removes them - see notebook 02."""
+    registry = f"{db}.{REGISTRY}"
+    if not _exists(spark, registry):
+        return {}
+    removed = {}
+    for t in PII_TABLES:
+        name = f"{db}.{t}"
+        if not _exists(spark, name) or "customer_id" not in spark.table(name).columns:
+            continue
+        on = "sha2(trim(CAST(t.customer_id AS STRING)), 256) = r.customer_id_hash"
+        n = spark.sql(f"SELECT count(*) FROM {name} t JOIN {registry} r ON {on}").first()[0]
+        if n:
+            spark.sql(f"MERGE INTO {name} t USING {registry} r ON {on} WHEN MATCHED THEN DELETE")
+            removed[t] = n
+    return removed
+
+
+def purge_erased_files(spark, db: str, retain_hours: int = 168) -> None:
+    """Make erasures physical. With deletion vectors (the Databricks default) DELETE only marks rows as removed,
+    so REORG ... APPLY (PURGE) rewrites those files first; VACUUM then removes old files once they are older
+    than the retention period (7 days by default), after which time travel can no longer read the rows."""
+    for t in PII_TABLES:
+        name = f"{db}.{t}"
+        if _exists(spark, name):
+            spark.sql(f"REORG TABLE {name} APPLY (PURGE)")
+            spark.sql(f"VACUUM {name} RETAIN {int(retain_hours)} HOURS")
+
+
+# ---------------------------------------------------------------- silver
+
+def _quarantine(bad: DataFrame, table: str, files: list[str]) -> None:
+    """Append rejected rows. Reprocessing a file replaces that file's rows, so retries don't duplicate them."""
+    spark = bad.sparkSession
+    if files and _exists(spark, table):
+        spark.sql(f"DELETE FROM {table} WHERE _source_file IN ({_sql_list(files)})")
     (bad.withColumn("_quarantined_at", F.current_timestamp())
         .write.format("delta").mode("append").option("mergeSchema", True).saveAsTable(table))
 
 
 def silver_orders_batch(bronze: DataFrame, db: str) -> None:
-    """Validate, quarantine bad rows, deduplicate and MERGE one batch of bronze orders."""
+    """Validate, quarantine bad rows, drop erased customers, deduplicate and MERGE one batch of orders."""
     good, bad = split_orders(bronze)
-    _quarantine(bad, f"{db}.silver_orders_quarantine")
-    merge_orders(good, f"{db}.silver_orders")
+    _quarantine(_drop_deleted(bad, db), f"{db}.silver_orders_quarantine", _files(bronze))
+    merge_orders(_drop_deleted(good, db), f"{db}.silver_orders")
 
 
 def silver_customers_batch(bronze: DataFrame, db: str) -> None:
-    """Validate, quarantine bad rows and apply one batch of customer changes as SCD Type 2."""
+    """Validate, quarantine bad rows, drop erased customers and apply one batch of changes as SCD Type 2."""
     good, bad = split_customers(bronze)
-    _quarantine(bad, f"{db}.silver_customers_quarantine")
-    merge_scd2(good, f"{db}.dim_customer")
+    _quarantine(_drop_deleted(bad, db), f"{db}.silver_customers_quarantine", _files(bronze))
+    merge_scd2(_drop_deleted(good, db), f"{db}.dim_customer")
 
 
-def build_gold(spark, db: str) -> None:
+# ---------------------------------------------------------------- gold
+
+def _version(spark, table: str) -> int:
+    return spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()["version"]
+
+
+def _changes(spark, table: str, start: int, end: int) -> DataFrame:
+    return (spark.read.format("delta").option("readChangeFeed", "true")
+            .option("startingVersion", start).option("endingVersion", end).table(table))
+
+
+def _save_state(spark, db: str, versions: dict[str, int]) -> None:
+    (spark.createDataFrame(list(versions.items()), "source_table STRING, version BIGINT")
+        .write.format("delta").mode("overwrite").saveAsTable(f"{db}.{GOLD_STATE}"))
+
+
+def full_gold_frames(spark, db: str) -> dict[str, DataFrame]:
+    """Gold computed from scratch from silver (no writes)."""
     orders, dim = spark.table(f"{db}.silver_orders"), spark.table(f"{db}.dim_customer")
-    for name, df in (("gold_daily_city_sales", gold_daily_city_sales(orders_with_customer_version(orders, dim))),
-                     ("gold_customer_value", gold_customer_value(orders, dim))):
-        df.write.format("delta").mode("overwrite").option("overwriteSchema", True).saveAsTable(f"{db}.{name}")
+    return {"gold_daily_city_sales": gold_daily_city_sales(orders_with_customer_version(orders, dim)),
+            "gold_customer_value": gold_customer_value(orders, dim)}
+
+
+def _affected(spark, db: str, since: dict[str, int], now: dict[str, int]) -> tuple[set, set]:
+    """(order dates, customer ids) whose gold rows may have changed since the last gold run.
+
+    - a changed or deleted order: its date and its customer;
+    - a new customer version from time S (a move, a new customer): that customer, and the dates of their
+      orders placed at or after S - only those orders can switch city in the point-in-time join;
+    - an erased customer: their deleted orders' dates come from the orders feed above.
+    """
+    dates, customers = set(), set()
+    orders = spark.table(f"{db}.silver_orders")
+    if now["silver_orders"] > since["silver_orders"]:
+        ch = _changes(spark, f"{db}.silver_orders", since["silver_orders"] + 1, now["silver_orders"])
+        for r in ch.select(F.to_date("order_ts").alias("d"), "customer_id").distinct().collect():
+            dates.add(r["d"])
+            customers.add(r["customer_id"])
+    if now["dim_customer"] > since["dim_customer"]:
+        ch = _changes(spark, f"{db}.dim_customer", since["dim_customer"] + 1, now["dim_customer"])
+        customers |= {r[0] for r in ch.select("customer_id").distinct().collect()}
+        starts = (ch.filter("_change_type IN ('insert', 'update_postimage')")
+                  .select("customer_id", F.when(F.col("_change_type") == "insert", F.col("start_ts"))
+                          .otherwise(F.col("end_ts")).alias("since"))
+                  .groupBy("customer_id").agg(F.min("since").alias("since")))
+        moved = orders.join(starts, "customer_id").filter(F.col("order_ts") >= F.col("since"))
+        dates |= {r[0] for r in moved.select(F.to_date("order_ts")).distinct().collect()}
+    dates.discard(None)
+    customers.discard(None)
+    return dates, customers
+
+
+def _merge_gold(spark, target: str, src: DataFrame, keys: tuple[str, ...], scope: str) -> None:
+    """Replace the gold rows in scope (a SQL condition on t) with freshly computed ones, in one atomic MERGE."""
+    src.createOrReplaceTempView("_gold_src")
+    on = " AND ".join(f"t.{k} = s.{k}" for k in keys)
+    spark.sql(f"""
+        MERGE INTO {target} t USING _gold_src s ON {on}
+        WHEN MATCHED THEN UPDATE SET *
+        WHEN NOT MATCHED THEN INSERT *
+        WHEN NOT MATCHED BY SOURCE AND {scope} THEN DELETE
+    """)
+
+
+def build_gold(spark, db: str, full_refresh: bool = False) -> dict:
+    """Update the gold tables. After the first run only the dates and customers touched since the last run
+    are recomputed (read from the silver change data feed) - not the whole history.
+    Returns {"mode": "full" | "incremental", "dates": n, "customers": n}."""
+    now = {t: _version(spark, f"{db}.{t}") for t in ("silver_orders", "dim_customer")}
+    gold_ready = all(_exists(spark, f"{db}.{t}") for t in ("gold_daily_city_sales", "gold_customer_value", GOLD_STATE))
+    if full_refresh or not gold_ready:
+        for name, df in full_gold_frames(spark, db).items():
+            df.write.format("delta").mode("overwrite").option("overwriteSchema", True).saveAsTable(f"{db}.{name}")
+        _save_state(spark, db, now)
+        return {"mode": "full", "dates": None, "customers": None}
+
+    since = {r["source_table"]: r["version"] for r in spark.table(f"{db}.{GOLD_STATE}").collect()}
+    dates, customers = _affected(spark, db, since, now)
+    orders, dim = spark.table(f"{db}.silver_orders"), spark.table(f"{db}.dim_customer")
+    if dates:
+        day_orders = orders.filter(F.to_date("order_ts").isin(sorted(dates)))
+        _merge_gold(spark, f"{db}.gold_daily_city_sales",
+                    gold_daily_city_sales(orders_with_customer_version(day_orders, dim)), ("order_date", "city"),
+                    "t.order_date IN (" + ", ".join(f"DATE'{d}'" for d in sorted(dates)) + ")")
+    if customers:
+        ids = sorted(customers)
+        _merge_gold(spark, f"{db}.gold_customer_value",
+                    gold_customer_value(orders.filter(F.col("customer_id").isin(ids)),
+                                        dim.filter(F.col("customer_id").isin(ids))),
+                    ("customer_id",), f"t.customer_id IN ({_sql_list(ids)})")
+    _save_state(spark, db, now)
+    return {"mode": "incremental", "dates": len(dates), "customers": len(customers)}
 
 
 def reconcile(spark, db: str) -> dict[str, bool]:
@@ -71,3 +266,82 @@ def reconcile(spark, db: str) -> dict[str, bool]:
             dim.filter("is_current").groupBy("customer_id").count().filter("count > 1").count() == 0,
         "no duplicate orders in silver": orders.select("order_id").distinct().count() == orders.count(),
     }
+
+
+# ---------------------------------------------------------------- run metrics and quality gate
+
+def unexpected_columns(columns, expected=ORDER_COLUMNS) -> list[str]:
+    """Source columns that are not in the contract (and not ingestion metadata)."""
+    return sorted(c for c in columns if c not in expected and c not in META)
+
+
+def gate_failures(metrics: dict, max_quarantine_rate: float = MAX_QUARANTINE_RATE) -> list[str]:
+    """Reasons this run must fail. Empty list = the gate passes."""
+    reasons = []
+    if metrics["quarantine_rate"] > max_quarantine_rate:
+        reasons.append(f"quarantine rate {metrics['quarantine_rate']:.1%} > {max_quarantine_rate:.1%}")
+    if not metrics["reconciled"]:
+        reasons.append("gold does not reconcile with silver")
+    return reasons
+
+
+RUN_SCHEMA = ("batch INT, run_at TIMESTAMP, bronze_orders BIGINT, quarantined_orders BIGINT, quarantine_rate DOUBLE, "
+              "top_failed_rule STRING, bronze_customers BIGINT, quarantined_customers BIGINT, silver_orders BIGINT, "
+              "dim_customer_rows BIGINT, current_customers BIGINT, erased_customers BIGINT, gold_mode STRING, "
+              "gold_dates_recomputed INT, gold_customers_recomputed INT, unexpected_columns STRING, "
+              "reconciled BOOLEAN, gate_passed BOOLEAN, gate_failures STRING")
+
+
+def record_run(spark, db: str, batch: int, gold: dict, max_quarantine_rate: float = MAX_QUARANTINE_RATE) -> dict:
+    """Measure this batch, decide the quality gate and append one row to pipeline_runs. Returns the row.
+    The caller fails the job when gate_passed is False (after the row is written, so failures are logged)."""
+    tag = f"batch_{batch:04d}."
+
+    def rows(table: str):
+        name = f"{db}.{table}"
+        return spark.table(name).filter(F.col("_source_file").contains(tag)) if _exists(spark, name) else None
+
+    def count(table: str) -> int:
+        df = rows(table)
+        return df.count() if df is not None else 0
+
+    bronze_orders, quarantined = count("bronze_orders"), count("silver_orders_quarantine")
+    q = rows("silver_orders_quarantine")
+    top = (q.select(F.explode("_dq_failures").alias("r")).groupBy("r").count()
+           .orderBy(F.desc("count"), "r").first()) if q is not None else None
+    dim = spark.table(f"{db}.dim_customer")
+    m = {
+        "batch": batch, "run_at": datetime.now(),
+        "bronze_orders": bronze_orders, "quarantined_orders": quarantined,
+        "quarantine_rate": round(quarantined / bronze_orders, 4) if bronze_orders else 0.0,
+        "top_failed_rule": top["r"] if top else None,
+        "bronze_customers": count("bronze_customers"), "quarantined_customers": count("silver_customers_quarantine"),
+        "silver_orders": spark.table(f"{db}.silver_orders").count(),
+        "dim_customer_rows": dim.count(), "current_customers": dim.filter("is_current").count(),
+        "erased_customers": spark.table(f"{db}.{REGISTRY}").count() if _exists(spark, f"{db}.{REGISTRY}") else 0,
+        "gold_mode": gold["mode"], "gold_dates_recomputed": gold["dates"],
+        "gold_customers_recomputed": gold["customers"],
+        "unexpected_columns": ", ".join(unexpected_columns(spark.table(f"{db}.bronze_orders").columns)) or None,
+        "reconciled": all(reconcile(spark, db).values()),
+    }
+    failures = gate_failures(m, max_quarantine_rate)
+    m["gate_passed"], m["gate_failures"] = not failures, "; ".join(failures) or None
+    cols = [c.split()[0] for c in RUN_SCHEMA.split(", ")]
+    (spark.createDataFrame([tuple(m[c] for c in cols)], RUN_SCHEMA)
+        .write.format("delta").mode("append").saveAsTable(f"{db}.{RUNS}"))
+    return m
+
+
+# ---------------------------------------------------------------- layout (Databricks only)
+
+def optimize_layout(spark, db: str) -> None:
+    """Liquid clustering + OPTIMIZE, so MERGEs, erasures (by customer) and incremental gold (by date) read
+    fewer files. Databricks only - not run in the local tests."""
+    for table, cols in CLUSTERING.items():
+        name = f"{db}.{table}"
+        if not _exists(spark, name):
+            continue
+        current = spark.sql(f"DESCRIBE DETAIL {name}").first().asDict().get("clusteringColumns") or []
+        if list(current) != list(cols):
+            spark.sql(f"ALTER TABLE {name} CLUSTER BY ({', '.join(cols)})")
+        spark.sql(f"OPTIMIZE {name}")

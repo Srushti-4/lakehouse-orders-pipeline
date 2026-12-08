@@ -1,12 +1,16 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 03 · Gold: business tables
+# MAGIC # 03 · Gold: business tables, run metrics and the quality gate
 # MAGIC - `gold_daily_city_sales` - revenue per day and city, using the customer's city **at the time of the
 # MAGIC   order** (point-in-time join on the SCD Type 2 dimension), so history doesn't change when someone moves.
 # MAGIC - `gold_customer_value` - one row per customer: current city, first/last order, orders, revenue.
 # MAGIC
-# MAGIC Gold is small and fully derived, so it is rebuilt each run; the checks at the end fail the job if the
-# MAGIC numbers don't reconcile with silver.
+# MAGIC **Incremental**: the first run builds gold in full. After that, the silver **change data feed** says which
+# MAGIC orders and customer versions changed, and only the affected dates and customers are recomputed and MERGEd.
+# MAGIC
+# MAGIC **Run metrics + quality gate**: every run appends a row to `pipeline_runs` (rows per layer, quarantine rate,
+# MAGIC most-broken rule, unexpected source columns, how much gold was recomputed, reconciliation). The job fails if
+# MAGIC more than `max_quarantine_rate` of the batch was quarantined or gold doesn't reconcile with silver.
 
 # COMMAND ----------
 
@@ -16,23 +20,43 @@ import sys
 dbutils.widgets.text("catalog", "workspace")
 dbutils.widgets.text("schema", "lakehouse")
 dbutils.widgets.text("src_path", "../src")
+dbutils.widgets.text("batch", "0")
+dbutils.widgets.text("max_quarantine_rate", "0.05")
+dbutils.widgets.dropdown("full_refresh", "false", ["false", "true"])
+dbutils.widgets.dropdown("optimize", "true", ["true", "false"])
 catalog, schema = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 sys.path.append(os.path.abspath(dbutils.widgets.get("src_path")))
 
-from lakehouse.pipeline import build_gold, reconcile  # noqa: E402
+from lakehouse.pipeline import build_gold, optimize_layout, reconcile, record_run  # noqa: E402
 
 db = f"{catalog}.{schema}"
-build_gold(spark, db)
+gold = build_gold(spark, db, full_refresh=dbutils.widgets.get("full_refresh") == "true")
+print("Gold:", gold)
 display(spark.table(f"{db}.gold_daily_city_sales"))
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Reconciliation checks
+# MAGIC ### Reconciliation, run metrics and the gate
 
 # COMMAND ----------
 
-checks = reconcile(spark, db)
-for name, ok in checks.items():
+for name, ok in reconcile(spark, db).items():
     print(("PASS  " if ok else "FAIL  ") + name)
-assert all(checks.values()), "Gold does not reconcile with silver - see the checks above"
+run = record_run(spark, db, int(dbutils.widgets.get("batch")), gold,
+                 max_quarantine_rate=float(dbutils.widgets.get("max_quarantine_rate")))
+display(spark.table(f"{db}.pipeline_runs").orderBy("run_at"))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Layout: liquid clustering + OPTIMIZE
+# MAGIC Clustering silver orders by `customer_id, order_ts` and gold by `order_date` / `customer_id` keeps the
+# MAGIC erasure MERGEs (by customer) and incremental gold (by date) reading few files.
+
+# COMMAND ----------
+
+if dbutils.widgets.get("optimize") == "true":
+    optimize_layout(spark, db)
+
+assert run["gate_passed"], f"Quality gate failed: {run['gate_failures']}"

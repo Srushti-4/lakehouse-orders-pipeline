@@ -1,7 +1,8 @@
 """Delta Lake MERGE writes for the silver layer: idempotent upserts and SCD Type 2 history.
 
 Both functions can be re-run with the same input without changing the result, so a failed or repeated
-batch is safe to replay.
+batch is safe to replay. Both silver tables keep a change data feed, which the gold step reads to
+recompute only what changed.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ def merge_orders(updates: DataFrame, target: str) -> None:
     updates = latest_per_key(updates, ["order_id"], "updated_at")
     if not _exists(spark, target):
         updates.limit(0).write.format("delta").saveAsTable(target)
+        spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES (delta.enableChangeDataFeed = true)")
     updates.createOrReplaceTempView("_orders_updates")
     spark.sql(f"""
         MERGE INTO {target} t
@@ -45,7 +47,7 @@ def merge_scd2(updates: DataFrame, target: str, key: str = "customer_id",
     if not _exists(spark, target):
         cols = ", ".join(f"{c} STRING" for c in (key, *tracked))
         spark.sql(f"CREATE TABLE {target} ({cols}, start_ts TIMESTAMP, end_ts TIMESTAMP, is_current BOOLEAN) "
-                  "USING DELTA")
+                  "USING DELTA TBLPROPERTIES (delta.enableChangeDataFeed = true)")
     updates.createOrReplaceTempView("_scd2_updates")
     changed = " OR ".join(f"NOT (t.{c} <=> s.{c})" for c in tracked)
     newer = f"s.{ts} > t.start_ts"

@@ -2,8 +2,10 @@
 #
 #   databricks bundle deploy -t free
 #   databricks bundle run -t free lakehouse_job --params batch=0     # then batch=1, 2, ...
-#   databricks bundle run -t free orders_pipeline                    # declarative (DLT) version
+#   databricks bundle run -t free orders_pipeline                    # declarative (DLT) version on its own
 #
+# The job runs both versions - notebooks and the Lakeflow pipeline - from the same files, then checks that
+# their gold tables are identical. It also deploys an AI/BI dashboard on the gold tables and run metrics.
 # No clusters are defined: everything runs on serverless compute (works on Databricks Free Edition).
 
 bundle:
@@ -16,16 +18,24 @@ variables:
   schema:
     description: Schema for the notebook pipeline (the Lakeflow pipeline uses <schema>_dlt)
     default: lakehouse
+  warehouse_id:
+    description: SQL warehouse for the dashboard (override with --var warehouse_id=... if the name differs)
+    lookup:
+      warehouse: Serverless Starter Warehouse
 
 resources:
   jobs:
     lakehouse_job:
       name: lakehouse-orders-job
-      description: Generate a day of data, then bronze (Auto Loader) -> silver (MERGE, SCD2) -> gold.
+      description: >-
+        Generate a day of data; bronze (Auto Loader) -> silver (MERGE, SCD2, erasure) -> gold (incremental,
+        metrics, quality gate); the Lakeflow pipeline on the same files; then check both gold outputs match.
       max_concurrent_runs: 1
       parameters:
         - name: batch
           default: "0"
+        - name: max_quarantine_rate     # the quality gate: fail if more of a batch than this is quarantined
+          default: "0.05"
       tasks:
         - task_key: generate
           notebook_task:
@@ -42,6 +52,9 @@ resources:
               catalog: ${var.catalog}
               schema: ${var.schema}
               src_path: ${workspace.file_path}/src
+          # A new source column stops Auto Loader once (addNewColumns); the retry picks up the new schema.
+          max_retries: 2
+          min_retry_interval_millis: 10000
         - task_key: silver
           depends_on: [{ task_key: bronze }]
           notebook_task:
@@ -54,6 +67,18 @@ resources:
           depends_on: [{ task_key: silver }]
           notebook_task:
             notebook_path: ./notebooks/03_gold.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              src_path: ${workspace.file_path}/src
+        - task_key: lakeflow
+          depends_on: [{ task_key: generate }]
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.orders_pipeline.id}
+        - task_key: compare
+          depends_on: [{ task_key: gold }, { task_key: lakeflow }]
+          notebook_task:
+            notebook_path: ./notebooks/04_compare_with_lakeflow.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -72,6 +97,14 @@ resources:
       configuration:
         lakehouse.src_path: ${workspace.file_path}/src
         lakehouse.landing: /Volumes/${var.catalog}/${var.schema}/landing
+
+  dashboards:
+    lakehouse_dashboard:
+      display_name: Retail Orders Lakehouse
+      file_path: ./dashboards/lakehouse.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      dataset_catalog: ${var.catalog}     # the dashboard's queries use unqualified table names
+      dataset_schema: ${var.schema}
 
 targets:
   dev:
