@@ -202,10 +202,27 @@ run only on Databricks.
 
 ## Benchmark
 
-`scripts/benchmark.py` builds a 3-million-order history (60 days x 50,000 orders, 500,000 customers) and applies
-one new day the way the pipeline does, then compares incremental gold with a full rebuild on the same data
-(and checks they are identical). It runs in CI after the tests; the numbers are in the run's job summary and
-in `results/benchmark.md` (a build artifact).
+`scripts/benchmark.py` builds a 3-million-order history (60 days x 50,000 orders, 500,000 customers, one file
+per day as daily loads would leave it) and applies one new day - 50,000 new orders, 1,000 status updates and
+200 customer moves - the way the pipeline does. It runs in CI after the tests (GitHub-hosted runner, 4 vCPU):
+
+| Step | Time | Detail |
+|---|---|---|
+| Day's MERGE into silver_orders | 5.9 s | 50,000 inserted, 1,000 updated; **2 of 60 files rewritten** |
+| SCD2 MERGE (200 moves) | 3.7 s | |
+| Incremental gold | 13.4 s | 2 of 61 dates and 50,628 of 500,000 customers recomputed |
+| Full gold rebuild (same data) | 7.9 s | every date and customer |
+
+Incremental gold equals the full rebuild (checked on every run).
+
+**What it shows.** The silver MERGE scales the way it should: it rewrote only the files holding the changed
+rows. Incremental gold does **not** pay off at this size: on one machine a full rebuild of 3 million rows is
+cheap, while the incremental path has fixed costs (reading the change feed, MERGE) and the customer table
+still scans every order of the 50,000 customers touched that day. The first version was 3x slower than a
+full rebuild because it passed those customers as a 50,000-value `IN (...)` list and filtered dates in a way
+that couldn't skip files; joining on a table of affected keys and using date ranges cut it from 32.5 s to
+13.4 s. Incremental gold makes sense when history is much larger than a day's changes and silver is clustered
+by the keys gold reads (`optimize_layout` does that on Databricks) - otherwise, rebuild.
 
 ## Tech
 
