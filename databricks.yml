@@ -1,10 +1,11 @@
 # Databricks Asset Bundle: the lakehouse as a Databricks Job (notebooks) and a Lakeflow pipeline.
 #
 #   databricks bundle deploy -t free
-#   databricks bundle run -t free lakehouse_job --params batch=0     # then batch=1, 2, ...
-#   databricks bundle run -t free orders_pipeline                    # declarative (DLT) version on its own
+#   databricks bundle run -t free generate_job --params batch=0      # then batch=1, 2, 3, 4
+#     -> the new files start lakehouse_job (file-arrival trigger); run it by hand with
+#        databricks bundle run -t free lakehouse_job
 #
-# The job runs both versions - notebooks and the Lakeflow pipeline - from the same files, then checks that
+# lakehouse_job runs both versions - notebooks and the Lakeflow pipeline - from the same files, then checks that
 # their gold tables are identical. It also deploys an AI/BI dashboard on the gold tables and run metrics.
 # No clusters are defined: everything runs on serverless compute (works on Databricks Free Edition).
 
@@ -25,17 +26,12 @@ variables:
 
 resources:
   jobs:
-    lakehouse_job:
-      name: lakehouse-orders-job
-      description: >-
-        Generate a day of data; bronze (Auto Loader) -> silver (MERGE, SCD2, erasure) -> gold (incremental,
-        metrics, quality gate); the Lakeflow pipeline on the same files; then check both gold outputs match.
-      max_concurrent_runs: 1
+    generate_job:
+      name: lakehouse-generate-data
+      description: Write one day of source files to the landing volume. The new files start lakehouse_job.
       parameters:
         - name: batch
           default: "0"
-        - name: max_quarantine_rate     # the quality gate: fail if more of a batch than this is quarantined
-          default: "0.05"
       tasks:
         - task_key: generate
           notebook_task:
@@ -44,8 +40,28 @@ resources:
               catalog: ${var.catalog}
               schema: ${var.schema}
               src_path: ${workspace.file_path}/src
+
+    lakehouse_job:
+      name: lakehouse-orders-job
+      description: >-
+        Starts when files land. Bronze (Auto Loader) -> silver (MERGE, SCD2, erasure) -> gold (incremental,
+        metrics, quality gate) -> governance; the Lakeflow pipeline on the same files; then check both gold
+        outputs match. Emails the owner on failure.
+      max_concurrent_runs: 1
+      trigger:
+        file_arrival:
+          url: /Volumes/${var.catalog}/${var.schema}/landing/
+          min_time_between_triggers_seconds: 60
+          wait_after_last_change_seconds: 60     # a batch is three files; wait until all have landed
+      email_notifications:
+        on_failure: [ "${workspace.current_user.userName}" ]
+      parameters:
+        - name: batch                   # "latest" = the newest batch in bronze (what a triggered run needs)
+          default: latest
+        - name: max_quarantine_rate     # the quality gate: fail if more of a batch than this is quarantined
+          default: "0.05"
+      tasks:
         - task_key: bronze
-          depends_on: [{ task_key: generate }]
           notebook_task:
             notebook_path: ./notebooks/01_bronze_autoloader.py
             base_parameters:
@@ -71,8 +87,15 @@ resources:
               catalog: ${var.catalog}
               schema: ${var.schema}
               src_path: ${workspace.file_path}/src
+        - task_key: governance
+          depends_on: [{ task_key: gold }]
+          notebook_task:
+            notebook_path: ./notebooks/05_governance.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              src_path: ${workspace.file_path}/src
         - task_key: lakeflow
-          depends_on: [{ task_key: generate }]
           pipeline_task:
             pipeline_id: ${resources.pipelines.orders_pipeline.id}
         - task_key: compare
@@ -83,6 +106,24 @@ resources:
               catalog: ${var.catalog}
               schema: ${var.schema}
               src_path: ${workspace.file_path}/src
+
+    freshness_job:
+      name: lakehouse-freshness-check
+      description: Fails (and emails the owner) when no new source file has arrived for max_hours.
+      schedule:
+        quartz_cron_expression: "0 0 8 * * ?"     # daily 08:00 UTC
+        timezone_id: UTC
+      email_notifications:
+        on_failure: [ "${workspace.current_user.userName}" ]
+      tasks:
+        - task_key: freshness
+          notebook_task:
+            notebook_path: ./notebooks/06_freshness.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              src_path: ${workspace.file_path}/src
+              max_hours: "24"
 
   pipelines:
     orders_pipeline:
@@ -114,5 +155,7 @@ targets:
   # Databricks Free Edition: the catalog is called "workspace".
   free:
     mode: development
+    presets:
+      trigger_pause_status: UNPAUSED     # development mode pauses triggers and schedules by default
     variables:
       catalog: workspace

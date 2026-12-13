@@ -15,7 +15,9 @@ versions on the same files and checks that their gold tables are identical.
 
 On top of the medallion layers: **GDPR erasure** (hashed registry, deletes in every layer, purge + VACUUM),
 a **schema change** mid-stream, **incremental gold** from the change data feed, a **run-metrics table with a
-quality gate**, liquid clustering, and an **AI/BI dashboard**.
+quality gate**, **Unity Catalog governance** (column mask, row filter, PII tags), **file-arrival triggers,
+failure emails and a freshness check**, liquid clustering, an **AI/BI dashboard**, and a **benchmark** at
+3 million orders.
 
 ```mermaid
 flowchart LR
@@ -73,6 +75,20 @@ still read older versions, and with deletion vectors (the Databricks default) th
 `purge_erased_files` runs `REORG TABLE ... APPLY (PURGE)` and `VACUUM`; the end-to-end test shows time travel
 to the old version fails afterwards.
 
+**Governance (Unity Catalog).** Notebook `05_governance` applies:
+- a **column mask** `mask_name` on customer names - real names for the pipeline's identity and `pii_readers`,
+  `C***` for everyone else;
+- a **row filter** `city_filter` on the gold tables - `lakehouse_admins` see all cities, regional analyst groups
+  only the cities mapped to them in the `region_access` table (access changes are a row insert, not a deploy);
+- **tags** `pii = identifier | name` on the customer columns.
+
+The policy SQL is generated in `lakehouse/governance.py` and its logic is unit-tested on local Spark.
+
+**Runs itself, and tells you when it breaks.** `generate_job` writes a day of files; their arrival starts
+`lakehouse_job` (file-arrival trigger). The job emails its owner on any failure - including the quality gate.
+A trigger can't notice files that never come, so `freshness_job` runs daily and fails if the newest file is
+more than 24 hours old.
+
 **Two versions, one answer.** Notebook `04_compare_with_lakeflow` compares the notebook and Lakeflow gold
 tables row by row (`exceptAll` both ways) and fails the job if they differ.
 
@@ -85,11 +101,15 @@ src/lakehouse/
   merge.py        Delta MERGE: idempotent order upsert, SCD Type 2 in one MERGE (both with change data feed)
   pipeline.py     the steps the notebooks run: bronze, erasure, silver, incremental gold, run metrics + gate
   generate.py     deterministic synthetic batches with planted problems, a schema change and an erasure request
+  governance.py   Unity Catalog column mask, row filter and PII tags (SQL generated + unit-tested)
+  monitoring.py   latest batch for triggered runs, freshness check
 notebooks/        00 generate -> 01 bronze (Auto Loader) -> 02 silver (MERGE, erasure) -> 03 gold (incremental,
-                  metrics, gate, clustering) ; 04 compare with the Lakeflow version
+                  metrics, gate, clustering) -> 05 governance ; 04 compare with Lakeflow ; 06 freshness
+scripts/          benchmark.py - 3M-order history: day's MERGE, incremental gold vs full rebuild
 pipelines/        orders_pipeline.py - the Lakeflow / DLT version (expectations, APPLY CHANGES SCD1/SCD2)
 dashboards/       lakehouse.lvdash.json - AI/BI dashboard: revenue by city, quarantine rate, gold work per run
-databricks.yml    Asset Bundle: the Job (6 tasks, both versions + comparison), the pipeline, the dashboard
+databricks.yml    Asset Bundle: generate job, the file-triggered main job (both versions + comparison +
+                  governance, failure emails), the daily freshness job, the pipeline, the dashboard
 tests/            pytest on local Spark: transforms, generator, Delta MERGE / SCD2, end-to-end run
 ```
 
@@ -123,12 +143,17 @@ while the hand-written MERGE ignores anything older than the current version.
 ```bash
 databricks auth login --host https://<your-workspace-url>
 databricks bundle deploy -t free
-databricks bundle run -t free lakehouse_job --params batch=0
-databricks bundle run -t free lakehouse_job --params batch=1     # a second day: moves, updates, late orders
-databricks bundle run -t free lakehouse_job --params batch=2     # coupon_code appears (schema change)
-databricks bundle run -t free lakehouse_job --params batch=3     # a GDPR erasure request
-databricks bundle run -t free lakehouse_job --params batch=4
+databricks bundle run -t free generate_job --params batch=0
+# the new files start lakehouse_job about a minute later (file-arrival trigger) - watch it under Jobs
+databricks bundle run -t free generate_job --params batch=1     # moves, updates, late orders
+databricks bundle run -t free generate_job --params batch=2     # coupon_code appears (schema change)
+databricks bundle run -t free generate_job --params batch=3     # a GDPR erasure request
+databricks bundle run -t free generate_job --params batch=4
 ```
+
+`lakehouse_job` can also be started by hand: `databricks bundle run -t free lakehouse_job`. The `free` target
+unpauses triggers and schedules (development mode pauses them) - so `freshness_job` will email you if you stop
+generating data for a day; pause it in the Jobs UI if you don't want that.
 
 Each job run also updates the Lakeflow pipeline (schema `lakehouse_dlt`) and compares the two. The dashboard
 looks up the "Serverless Starter Warehouse"; pass `--var warehouse_id=<id>` if yours has another name.
@@ -174,6 +199,13 @@ It also checks that:
 Unit tests cover the gate (it fails at 12% quarantined), schema-drift detection and the table comparison
 used against the Lakeflow version. The notebooks-vs-Lakeflow comparison, liquid clustering and the dashboard
 run only on Databricks.
+
+## Benchmark
+
+`scripts/benchmark.py` builds a 3-million-order history (60 days x 50,000 orders, 500,000 customers) and applies
+one new day the way the pipeline does, then compares incremental gold with a full rebuild on the same data
+(and checks they are identical). It runs in CI after the tests; the numbers are in the run's job summary and
+in `results/benchmark.md` (a build artifact).
 
 ## Tech
 

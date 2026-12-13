@@ -20,13 +20,14 @@ import sys
 dbutils.widgets.text("catalog", "workspace")
 dbutils.widgets.text("schema", "lakehouse")
 dbutils.widgets.text("src_path", "../src")
-dbutils.widgets.text("batch", "0")
+dbutils.widgets.text("batch", "latest")   # "latest" when the run was started by new files
 dbutils.widgets.text("max_quarantine_rate", "0.05")
 dbutils.widgets.dropdown("full_refresh", "false", ["false", "true"])
 dbutils.widgets.dropdown("optimize", "true", ["true", "false"])
 catalog, schema = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 sys.path.append(os.path.abspath(dbutils.widgets.get("src_path")))
 
+from lakehouse.monitoring import latest_batch  # noqa: E402
 from lakehouse.pipeline import build_gold, optimize_layout, reconcile, record_run  # noqa: E402
 
 db = f"{catalog}.{schema}"
@@ -43,7 +44,9 @@ display(spark.table(f"{db}.gold_daily_city_sales"))
 
 for name, ok in reconcile(spark, db).items():
     print(("PASS  " if ok else "FAIL  ") + name)
-run = record_run(spark, db, int(dbutils.widgets.get("batch")), gold,
+batch = dbutils.widgets.get("batch")
+batch = latest_batch(spark.table(f"{db}.bronze_orders")) if batch == "latest" else int(batch)
+run = record_run(spark, db, batch, gold,
                  max_quarantine_rate=float(dbutils.widgets.get("max_quarantine_rate")))
 display(spark.table(f"{db}.pipeline_runs").orderBy("run_at"))
 

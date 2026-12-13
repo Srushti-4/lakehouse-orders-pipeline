@@ -22,3 +22,24 @@ jobs:
         run: ruff check --output-format github .
       - name: Tests - unit, Delta MERGE / SCD2, and the 5-day end-to-end run on local Spark + Delta
         run: python -m pytest -v -rs
+
+  benchmark:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt -e .
+      - name: Benchmark - 3M-order history, incremental gold vs full rebuild (results in the job summary)
+        run: python scripts/benchmark.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark
+          path: results/benchmark.md
