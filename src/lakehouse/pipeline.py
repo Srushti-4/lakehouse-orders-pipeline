@@ -9,7 +9,7 @@ Every step is idempotent: replaying a batch leaves every table as it was.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
@@ -185,33 +185,44 @@ def full_gold_frames(spark, db: str) -> dict[str, DataFrame]:
             "gold_customer_value": gold_customer_value(orders, dim)}
 
 
-def _affected(spark, db: str, since: dict[str, int], now: dict[str, int]) -> tuple[set, set]:
-    """(order dates, customer ids) whose gold rows may have changed since the last gold run.
+def _affected(spark, db: str, since: dict[str, int], now: dict[str, int]) -> tuple[set, DataFrame | None]:
+    """(order dates, DataFrame of customer ids) whose gold rows may have changed since the last gold run.
 
     - a changed or deleted order: its date and its customer;
     - a new customer version from time S (a move, a new customer): that customer, and the dates of their
-      orders placed at or after S - only those orders can switch city in the point-in-time join;
+      orders placed at or after S - only those can switch city in the point-in-time join;
     - an erased customer: their deleted orders' dates come from the orders feed above.
+    Customers stay a DataFrame (a day can touch tens of thousands); dates are few, so they are collected.
     """
-    dates, customers = set(), set()
+    dates, customer_frames = set(), []
     orders = spark.table(f"{db}.silver_orders")
     if now["silver_orders"] > since["silver_orders"]:
         ch = _changes(spark, f"{db}.silver_orders", since["silver_orders"] + 1, now["silver_orders"])
-        for r in ch.select(F.to_date("order_ts").alias("d"), "customer_id").distinct().collect():
-            dates.add(r["d"])
-            customers.add(r["customer_id"])
+        dates |= {r[0] for r in ch.select(F.to_date("order_ts")).distinct().collect()}
+        customer_frames.append(ch.select("customer_id"))
     if now["dim_customer"] > since["dim_customer"]:
         ch = _changes(spark, f"{db}.dim_customer", since["dim_customer"] + 1, now["dim_customer"])
-        customers |= {r[0] for r in ch.select("customer_id").distinct().collect()}
+        customer_frames.append(ch.select("customer_id"))
         starts = (ch.filter("_change_type IN ('insert', 'update_postimage')")
                   .select("customer_id", F.when(F.col("_change_type") == "insert", F.col("start_ts"))
                           .otherwise(F.col("end_ts")).alias("since"))
                   .groupBy("customer_id").agg(F.min("since").alias("since")))
-        moved = orders.join(starts, "customer_id").filter(F.col("order_ts") >= F.col("since"))
+        moved = orders.join(F.broadcast(starts), "customer_id").filter(F.col("order_ts") >= F.col("since"))
         dates |= {r[0] for r in moved.select(F.to_date("order_ts")).distinct().collect()}
     dates.discard(None)
-    customers.discard(None)
-    return dates, customers
+    if not customer_frames:
+        return dates, None
+    customers = customer_frames[0]
+    for f in customer_frames[1:]:
+        customers = customers.unionByName(f)
+    return dates, customers.filter("customer_id IS NOT NULL").distinct()
+
+
+def _on_dates(column: str, dates) -> str:
+    """SQL condition: `column` (a timestamp) falls on one of `dates`. Written as ranges so Delta can skip files
+    by their min/max statistics - to_date(column) IN (...) can't."""
+    return " OR ".join(f"({column} >= TIMESTAMP'{d} 00:00:00' AND "
+                       f"{column} < TIMESTAMP'{d + timedelta(days=1)} 00:00:00')" for d in sorted(dates))
 
 
 def _merge_gold(spark, target: str, src: DataFrame, keys: tuple[str, ...], scope: str) -> None:
@@ -223,6 +234,23 @@ def _merge_gold(spark, target: str, src: DataFrame, keys: tuple[str, ...], scope
         WHEN MATCHED THEN UPDATE SET *
         WHEN NOT MATCHED THEN INSERT *
         WHEN NOT MATCHED BY SOURCE AND {scope} THEN DELETE
+    """)
+
+
+def _merge_by_keys(spark, target: str, fresh: DataFrame, affected: DataFrame, key: str) -> None:
+    """Replace the target rows for the affected keys with `fresh`, joining on a key table instead of listing keys
+    in SQL. Affected keys with no fresh row (an erased customer) become delete markers."""
+    cols = fresh.columns
+    gone = (spark.table(target).select(key).join(affected, key)
+            .join(fresh.select(key), key, "left_anti"))
+    src = (fresh.withColumn("_delete", F.lit(False))
+           .unionByName(gone.withColumn("_delete", F.lit(True)), allowMissingColumns=True))
+    src.createOrReplaceTempView("_gold_src")
+    spark.sql(f"""
+        MERGE INTO {target} t USING _gold_src s ON t.{key} = s.{key}
+        WHEN MATCHED AND s._delete THEN DELETE
+        WHEN MATCHED THEN UPDATE SET {", ".join(f"{c} = s.{c}" for c in cols)}
+        WHEN NOT MATCHED AND NOT s._delete THEN INSERT ({", ".join(cols)}) VALUES ({", ".join(f"s.{c}" for c in cols)})
     """)
 
 
@@ -242,18 +270,20 @@ def build_gold(spark, db: str, full_refresh: bool = False) -> dict:
     dates, customers = _affected(spark, db, since, now)
     orders, dim = spark.table(f"{db}.silver_orders"), spark.table(f"{db}.dim_customer")
     if dates:
-        day_orders = orders.filter(F.to_date("order_ts").isin(sorted(dates)))
         _merge_gold(spark, f"{db}.gold_daily_city_sales",
-                    gold_daily_city_sales(orders_with_customer_version(day_orders, dim)), ("order_date", "city"),
-                    "t.order_date IN (" + ", ".join(f"DATE'{d}'" for d in sorted(dates)) + ")")
-    if customers:
-        ids = sorted(customers)
-        _merge_gold(spark, f"{db}.gold_customer_value",
-                    gold_customer_value(orders.filter(F.col("customer_id").isin(ids)),
-                                        dim.filter(F.col("customer_id").isin(ids))),
-                    ("customer_id",), f"t.customer_id IN ({_sql_list(ids)})")
+                    gold_daily_city_sales(orders_with_customer_version(
+                        orders.filter(_on_dates("order_ts", dates)), dim)),
+                    ("order_date", "city"), "t.order_date IN (" + ", ".join(f"DATE'{d}'" for d in sorted(dates)) + ")")
+    n_customers = 0
+    if customers is not None:
+        n_customers = customers.count()                  # no .cache(): not available on serverless compute
+        if n_customers:
+            mine = F.broadcast(customers) if n_customers <= 200_000 else customers
+            _merge_by_keys(spark, f"{db}.gold_customer_value",
+                           gold_customer_value(orders.join(mine, "customer_id"), dim.join(mine, "customer_id")),
+                           customers, "customer_id")
     _save_state(spark, db, now)
-    return {"mode": "incremental", "dates": len(dates), "customers": len(customers)}
+    return {"mode": "incremental", "dates": len(dates), "customers": n_customers}
 
 
 def reconcile(spark, db: str) -> dict[str, bool]:

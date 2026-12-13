@@ -87,7 +87,9 @@ def main() -> int:
 
     # ---- history: silver orders written directly (with change data feed), one dim version per customer
     hist = orders(spark, 0, history_rows, a.days, a.customers)
-    hist.write.format("delta").saveAsTable(f"{DB}.silver_orders")
+    # One file per day, like a table that has been loaded day by day: file statistics then let Delta skip
+    # files when only a few dates are read or merged.
+    hist.repartitionByRange(a.days, "order_ts").write.format("delta").saveAsTable(f"{DB}.silver_orders")
     spark.sql(f"ALTER TABLE {DB}.silver_orders SET TBLPROPERTIES (delta.enableChangeDataFeed = true)")
     dim = spark.range(a.customers).select(
         F.format_string("C%06d", "id").alias("customer_id"), F.format_string("Customer %06d", "id").alias("name"),
