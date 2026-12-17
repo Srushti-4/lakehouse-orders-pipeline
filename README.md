@@ -64,8 +64,9 @@ recomputed, and whether gold reconciles with silver. The job fails (after loggin
 `max_quarantine_rate` (default 5%) of the batch was quarantined, or gold revenue / order counts don't match
 silver, or a customer has two current rows.
 
-**Incremental gold.** Both silver tables keep a Delta **change data feed**. The gold step reads the changes
-since its last run and recomputes only: the dates and customers of changed or deleted orders, and - for a new
+**Incremental gold, when it pays.** Both silver tables keep a Delta **change data feed**. The gold step reads
+the changes since its last run; for each gold table it either rebuilds (when over 5% of its keys changed - the
+benchmark showed that is faster) or recomputes only: the dates and customers of changed or deleted orders, and - for a new
 customer version starting at time S - that customer and the dates of their orders placed at or after S (only
 those can switch city). One `MERGE ... WHEN NOT MATCHED BY SOURCE ... DELETE` per gold table replaces exactly
 those rows. The test checks the result equals a full rebuild.
@@ -204,25 +205,30 @@ run only on Databricks.
 
 `scripts/benchmark.py` builds a 3-million-order history (60 days x 50,000 orders, 500,000 customers, one file
 per day as daily loads would leave it) and applies one new day - 50,000 new orders, 1,000 status updates and
-200 customer moves - the way the pipeline does. It runs in CI after the tests (GitHub-hosted runner, 4 vCPU):
+200 customer moves - the way the pipeline does. Then it updates gold for that same change three ways. It runs
+in CI after the tests (GitHub-hosted runner, 4 vCPU):
 
 | Step | Time | Detail |
 |---|---|---|
-| Day's MERGE into silver_orders | 5.9 s | 50,000 inserted, 1,000 updated; **2 of 60 files rewritten** |
-| SCD2 MERGE (200 moves) | 3.7 s | |
-| Incremental gold | 13.4 s | 2 of 61 dates and 50,628 of 500,000 customers recomputed |
-| Full gold rebuild (same data) | 7.9 s | every date and customer |
+| Day's MERGE into silver_orders | 5.5 s | 50,000 inserted, 1,000 updated; **2 of 60 files rewritten** |
+| SCD2 MERGE (200 moves) | 3.4 s | |
+| Gold, forced incremental | 12.3 s | daily table 2.2 s (2 of 61 dates), customer table 5.7 s (50,628 of 500,000) |
+| Gold, automatic choice | 8.7 s | daily: incremental (1.7 s); customer table: rebuilt (4.1 s) |
+| Gold, full rebuild | 7.5 s | daily table 2.9 s, customer table 4.4 s |
 
-Incremental gold equals the full rebuild (checked on every run).
+All three give identical gold tables (checked on every run).
 
-**What it shows.** The silver MERGE scales the way it should: it rewrote only the files holding the changed
-rows. Incremental gold does **not** pay off at this size: on one machine a full rebuild of 3 million rows is
-cheap, while the incremental path has fixed costs (reading the change feed, MERGE) and the customer table
-still scans every order of the 50,000 customers touched that day. The first version was 3x slower than a
-full rebuild because it passed those customers as a 50,000-value `IN (...)` list and filtered dates in a way
-that couldn't skip files; joining on a table of affected keys and using date ranges cut it from 32.5 s to
-13.4 s. Incremental gold makes sense when history is much larger than a day's changes and silver is clustered
-by the keys gold reads (`optimize_layout` does that on Databricks) - otherwise, rebuild.
+**What it shows.** The silver MERGE scales as it should: it rewrote only the files holding changed rows. For
+gold, the right method depends on how much of a table a day touches: the daily table (2 of 61 dates changed)
+is faster to update incrementally, while the customer table (10% of customers changed) is faster to rebuild.
+So `build_gold` now chooses per table - incremental when at most `max_incremental_share` (5%) of its keys
+changed, otherwise a rebuild - and logs the choice in `pipeline_runs`. At this size the automatic run is still
+slightly slower overall than a plain rebuild, because finding what changed (reading the change feed, counting
+keys) costs about 3 seconds; that cost is fixed, while a rebuild grows with history.
+
+The first incremental version was 3x slower than a rebuild (32.5 s): it passed the 50,000 affected customers
+as an `IN (...)` list and filtered dates in a way that couldn't skip files. Joining on a table of affected keys
+and filtering on date ranges fixed that.
 
 ## Tech
 
