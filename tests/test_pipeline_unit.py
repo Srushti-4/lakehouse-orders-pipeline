@@ -2,7 +2,7 @@
 contract for the new coupon_code column, and the table comparison used to check notebooks vs Lakeflow."""
 import pytest
 
-from lakehouse.pipeline import gate_failures, unexpected_columns
+from lakehouse.pipeline import choose_strategy, gate_failures, unexpected_columns
 from lakehouse.transforms import compare_tables, parse_orders
 
 COLS = ["order_id", "customer_id", "product_id", "quantity", "unit_price", "order_ts", "status", "updated_at"]
@@ -16,6 +16,13 @@ def test_gate_passes_a_normal_batch():
 def test_gate_fails_on_too_many_bad_rows_or_broken_reconciliation():
     reasons = gate_failures({"quarantine_rate": 0.12, "reconciled": False}, max_quarantine_rate=0.05)
     assert len(reasons) == 2 and "12.0% > 5.0%" in reasons[0]
+
+
+def test_gold_strategy_follows_the_share_of_keys_changed():
+    assert choose_strategy(2, 61) == "incremental"               # 3% of dates
+    assert choose_strategy(50_628, 500_000) == "full"            # 10% of customers: rebuilding was faster
+    assert choose_strategy(0, 100) == "none"
+    assert choose_strategy(10, 100, max_share=0.2) == "incremental"
 
 
 def test_unexpected_columns_ignores_contract_and_metadata():

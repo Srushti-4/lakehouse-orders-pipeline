@@ -9,6 +9,7 @@ Every step is idempotent: replaying a batch leaves every table as it was.
 """
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta
 
 from pyspark.sql import DataFrame
@@ -254,36 +255,70 @@ def _merge_by_keys(spark, target: str, fresh: DataFrame, affected: DataFrame, ke
     """)
 
 
-def build_gold(spark, db: str, full_refresh: bool = False) -> dict:
-    """Update the gold tables. After the first run only the dates and customers touched since the last run
-    are recomputed (read from the silver change data feed) - not the whole history.
-    Returns {"mode": "full" | "incremental", "dates": n, "customers": n}."""
+MAX_INCREMENTAL_SHARE = 0.05
+
+
+def choose_strategy(changed: int, total: int, max_share: float = MAX_INCREMENTAL_SHARE) -> str:
+    """'incremental' when the change touches at most max_share of a gold table's keys, else 'full'.
+    Measured at 3M orders: a day touching 10% of customers was faster to rebuild than to merge (benchmark)."""
+    if changed == 0:
+        return "none"
+    return "incremental" if total and changed / total <= max_share else "full"
+
+
+def _write_full(spark, db: str, name: str, df: DataFrame) -> None:
+    df.write.format("delta").mode("overwrite").option("overwriteSchema", True).saveAsTable(f"{db}.{name}")
+
+
+def build_gold(spark, db: str, full_refresh: bool = False,
+               max_incremental_share: float = MAX_INCREMENTAL_SHARE) -> dict:
+    """Update the gold tables from the silver change data feed. Each table chooses for itself: if the change
+    touches at most `max_incremental_share` of its keys (dates / customers), only those are recomputed and
+    MERGEd; otherwise the table is rebuilt, which is cheaper for big changes. The first run always builds in full.
+    Returns {"mode", "daily", "customer_value", "dates", "customers", "daily_s", "customer_value_s"}."""
     now = {t: _version(spark, f"{db}.{t}") for t in ("silver_orders", "dim_customer")}
     gold_ready = all(_exists(spark, f"{db}.{t}") for t in ("gold_daily_city_sales", "gold_customer_value", GOLD_STATE))
     if full_refresh or not gold_ready:
-        for name, df in full_gold_frames(spark, db).items():
-            df.write.format("delta").mode("overwrite").option("overwriteSchema", True).saveAsTable(f"{db}.{name}")
+        t0 = time.perf_counter()
+        frames = full_gold_frames(spark, db)
+        _write_full(spark, db, "gold_daily_city_sales", frames["gold_daily_city_sales"])
+        t1 = time.perf_counter()
+        _write_full(spark, db, "gold_customer_value", frames["gold_customer_value"])
         _save_state(spark, db, now)
-        return {"mode": "full", "dates": None, "customers": None}
+        return {"mode": "full", "daily": "full", "customer_value": "full", "dates": None, "customers": None,
+                "daily_s": round(t1 - t0, 2), "customer_value_s": round(time.perf_counter() - t1, 2)}
 
     since = {r["source_table"]: r["version"] for r in spark.table(f"{db}.{GOLD_STATE}").collect()}
     dates, customers = _affected(spark, db, since, now)
     orders, dim = spark.table(f"{db}.silver_orders"), spark.table(f"{db}.dim_customer")
-    if dates:
+    n_customers = customers.count() if customers is not None else 0   # no .cache(): not on serverless compute
+    total_dates = spark.table(f"{db}.gold_daily_city_sales").select("order_date").distinct().count()
+    total_customers = spark.table(f"{db}.gold_customer_value").count()
+    daily = choose_strategy(len(dates), total_dates, max_incremental_share)
+    value = choose_strategy(n_customers, total_customers, max_incremental_share)
+
+    t0 = time.perf_counter()
+    if daily == "incremental":
         _merge_gold(spark, f"{db}.gold_daily_city_sales",
                     gold_daily_city_sales(orders_with_customer_version(
                         orders.filter(_on_dates("order_ts", dates)), dim)),
                     ("order_date", "city"), "t.order_date IN (" + ", ".join(f"DATE'{d}'" for d in sorted(dates)) + ")")
-    n_customers = 0
-    if customers is not None:
-        n_customers = customers.count()                  # no .cache(): not available on serverless compute
-        if n_customers:
-            mine = F.broadcast(customers) if n_customers <= 200_000 else customers
-            _merge_by_keys(spark, f"{db}.gold_customer_value",
-                           gold_customer_value(orders.join(mine, "customer_id"), dim.join(mine, "customer_id")),
-                           customers, "customer_id")
+    elif daily == "full":
+        _write_full(spark, db, "gold_daily_city_sales", full_gold_frames(spark, db)["gold_daily_city_sales"])
+    t1 = time.perf_counter()
+    if value == "incremental":
+        mine = F.broadcast(customers) if n_customers <= 200_000 else customers
+        _merge_by_keys(spark, f"{db}.gold_customer_value",
+                       gold_customer_value(orders.join(mine, "customer_id"), dim.join(mine, "customer_id")),
+                       customers, "customer_id")
+    elif value == "full":
+        _write_full(spark, db, "gold_customer_value", full_gold_frames(spark, db)["gold_customer_value"])
+    t2 = time.perf_counter()
     _save_state(spark, db, now)
-    return {"mode": "incremental", "dates": len(dates), "customers": n_customers}
+    modes = {daily, value} - {"none"}
+    return {"mode": modes.pop() if len(modes) == 1 else ("mixed" if modes else "incremental"),
+            "daily": daily, "customer_value": value, "dates": len(dates), "customers": n_customers,
+            "daily_s": round(t1 - t0, 2), "customer_value_s": round(t2 - t1, 2)}
 
 
 def reconcile(spark, db: str) -> dict[str, bool]:
@@ -352,7 +387,9 @@ def record_run(spark, db: str, batch: int, gold: dict, max_quarantine_rate: floa
         "silver_orders": spark.table(f"{db}.silver_orders").count(),
         "dim_customer_rows": dim.count(), "current_customers": dim.filter("is_current").count(),
         "erased_customers": spark.table(f"{db}.{REGISTRY}").count() if _exists(spark, f"{db}.{REGISTRY}") else 0,
-        "gold_mode": gold["mode"], "gold_dates_recomputed": gold["dates"],
+        "gold_mode": gold["mode"] if gold["mode"] != "mixed"
+        else f"daily={gold['daily']}, customer_value={gold['customer_value']}",
+        "gold_dates_recomputed": gold["dates"],
         "gold_customers_recomputed": gold["customers"],
         "unexpected_columns": ", ".join(unexpected_columns(spark.table(f"{db}.bronze_orders").columns)) or None,
         "reconciled": all(reconcile(spark, db).values()),

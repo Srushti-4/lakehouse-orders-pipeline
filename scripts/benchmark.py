@@ -27,7 +27,7 @@ from pyspark.sql import SparkSession  # noqa: E402
 from pyspark.sql import functions as F  # noqa: E402
 
 from lakehouse.merge import merge_orders, merge_scd2  # noqa: E402
-from lakehouse.pipeline import build_gold, full_gold_frames  # noqa: E402
+from lakehouse.pipeline import GOLD_STATE, _save_state, build_gold, full_gold_frames  # noqa: E402
 from lakehouse.transforms import compare_tables  # noqa: E402
 
 DB = "bench"
@@ -119,10 +119,18 @@ def main() -> int:
                      F.timestamp_seconds(F.lit(move_ts)).alias("updated_at")))
     _, t_scd2 = timed(lambda: merge_scd2(moves, f"{DB}.dim_customer"))
 
-    gold, t_incr = timed(lambda: build_gold(spark, DB))
-    same = all(compare_tables(spark.table(f"{DB}.{name}"), full) == (0, 0)
-               for name, full in full_gold_frames(spark, DB).items())
-    _, t_full = timed(lambda: build_gold(spark, DB, full_refresh=True))
+    def matches_full() -> bool:
+        return all(compare_tables(spark.table(f"{DB}.{name}"), full) == (0, 0)
+                   for name, full in full_gold_frames(spark, DB).items())
+
+    # The same day's change, three ways. Resetting the gold state between runs makes each one redo the work.
+    state = {r["source_table"]: r["version"] for r in spark.table(f"{DB}.{GOLD_STATE}").collect()}
+    gold, t_incr = timed(lambda: build_gold(spark, DB, max_incremental_share=1.0))      # forced incremental
+    same = matches_full()
+    _save_state(spark, DB, state)
+    auto, t_auto = timed(lambda: build_gold(spark, DB))                                  # per-table choice
+    same = same and matches_full()
+    full, t_full = timed(lambda: build_gold(spark, DB, full_refresh=True))
     total_dates = spark.table(f"{DB}.gold_daily_city_sales").select("order_date").distinct().count()
     total_customers = spark.table(f"{DB}.gold_customer_value").count()
 
@@ -140,13 +148,16 @@ def main() -> int:
         f"{int(m.get('numTargetRowsUpdated', 0)):,} updated; files rewritten {m.get('numTargetFilesRemoved', '?')} "
         f"of {files_before} |",
         f"| SCD2 MERGE (200 moves) | {t_scd2:.1f} s | |",
-        f"| **Incremental gold** | **{t_incr:.1f} s** | {gold['dates']} of {total_dates} dates and "
-        f"{gold['customers']:,} of {total_customers:,} customers recomputed |",
-        f"| Full gold rebuild (same data) | {t_full:.1f} s | every date and customer |",
+        f"| Gold, forced incremental | {t_incr:.1f} s | daily {gold['daily_s']} s ({gold['dates']} of {total_dates} "
+        f"dates), customer value {gold['customer_value_s']} s ({gold['customers']:,} of {total_customers:,}) |",
+        f"| **Gold, automatic choice** | **{t_auto:.1f} s** | daily: {auto['daily']} ({auto['daily_s']} s), "
+        f"customer value: {auto['customer_value']} ({auto['customer_value_s']} s) |",
+        f"| Gold, full rebuild | {t_full:.1f} s | daily {full['daily_s']} s, "
+        f"customer value {full['customer_value_s']} s |",
         f"| First gold build | {t_first:.1f} s | |",
         "",
-        f"Incremental gold equals the full rebuild: **{'yes' if same else 'NO'}**. "
-        f"Speed-up: **{t_full / t_incr:.1f}x**.",
+        f"Incremental and automatic gold equal the full rebuild: **{'yes' if same else 'NO'}**. "
+        f"Automatic vs full rebuild: **{t_full / t_auto:.2f}x**; forced incremental vs full: {t_full / t_incr:.2f}x.",
         "",
     ]
     out = "\n".join(md)

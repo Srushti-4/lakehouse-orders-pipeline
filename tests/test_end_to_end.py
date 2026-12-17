@@ -44,7 +44,9 @@ def run_day(spark, landing, day):
     silver_orders_batch(orders, DB)
     silver_customers_batch(customers, DB)
     enforce_deletions(spark, DB)
-    return record_run(spark, DB, day, build_gold(spark, DB))
+    # Force the incremental path (the tiny test data would otherwise trip the 5% rebuild threshold), so the
+    # test proves incremental gold is correct; choose_strategy itself is unit-tested.
+    return record_run(spark, DB, day, build_gold(spark, DB, max_incremental_share=1.0))
 
 
 def _snapshot(spark):
