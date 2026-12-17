@@ -23,6 +23,8 @@ def test_gold_strategy_follows_the_share_of_keys_changed():
     assert choose_strategy(50_628, 500_000) == "full"            # 10% of customers: rebuilding was faster
     assert choose_strategy(0, 100) == "none"
     assert choose_strategy(10, 100, max_share=0.2) == "incremental"
+    assert choose_strategy(3, 2, max_share=1.0) == "incremental"  # new keys: changed > total, still allowed
+    assert choose_strategy(3, 2) == "full"
 
 
 def test_unexpected_columns_ignores_contract_and_metadata():

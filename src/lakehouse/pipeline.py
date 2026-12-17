@@ -263,7 +263,8 @@ def choose_strategy(changed: int, total: int, max_share: float = MAX_INCREMENTAL
     Measured at 3M orders: a day touching 10% of customers was faster to rebuild than to merge (benchmark)."""
     if changed == 0:
         return "none"
-    return "incremental" if total and changed / total <= max_share else "full"
+    # New keys (a first order on a new date, a new customer) are not in gold yet, so changed can exceed total.
+    return "incremental" if changed / max(total, changed) <= max_share else "full"
 
 
 def _write_full(spark, db: str, name: str, df: DataFrame) -> None:
